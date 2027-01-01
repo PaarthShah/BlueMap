@@ -24,12 +24,9 @@
  */
 package de.bluecolored.bluemap.core.world.mca.region;
 
-import com.flowpowered.math.vector.Vector2i;
 import de.bluecolored.bluemap.core.storage.compression.Compression;
 import de.bluecolored.bluemap.core.world.ChunkConsumer;
-import de.bluecolored.bluemap.core.world.Region;
 import de.bluecolored.bluemap.core.world.mca.ChunkLoader;
-import lombok.Getter;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -37,11 +34,9 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.regex.Pattern;
 
-@Getter
-public class MCARegion<T> implements Region<T> {
+public class MCARegion<T> extends FileRegion<T> {
 
     public static final String FILE_SUFFIX = ".mca";
     public static final Pattern FILE_PATTERN = Pattern.compile("^r\\.(-?\\d+)\\.(-?\\d+)\\.mca$");
@@ -55,163 +50,92 @@ public class MCARegion<T> implements Region<T> {
         CHUNK_COMPRESSION_MAP[4] = Compression.LZ4;
     }
 
-    private static final long FINGERPRINT_CACHE_MILLIS = 10_000;
-
-    private final Path regionFile;
-    private final ChunkLoader<T> chunkLoader;
-    private final Vector2i regionPos;
-
-    private transient long lastFingerprintUpdate;
-    private transient long lastFingerprint;
-
     public MCARegion(ChunkLoader<T> chunkLoader, Path regionFile) throws IllegalArgumentException {
-        this.chunkLoader = chunkLoader;
-        this.regionFile = regionFile;
-
-        String[] filenameParts = regionFile.getFileName().toString().split("\\.");
-        int rX = Integer.parseInt(filenameParts[1]);
-        int rZ = Integer.parseInt(filenameParts[2]);
-
-        this.regionPos = new Vector2i(rX, rZ);
+        super(chunkLoader, regionFile);
     }
 
     @Override
-    public T loadChunk(int chunkX, int chunkZ) throws IOException {
-        if (Files.notExists(regionFile)) return chunkLoader.emptyChunk();
+    protected T loadChunk(FileChannel channel, int chunkX, int chunkZ) throws IOException {
+        int xzChunk = (chunkZ & 0b11111) << 5 | (chunkX & 0b11111);
 
-        long fileLength = Files.size(regionFile);
-        if (fileLength == 0) return chunkLoader.emptyChunk();
+        byte[] header = new byte[4];
+        channel.position(xzChunk * 4);
+        readFully(channel, header, 0, 4);
 
-        try (FileChannel channel = FileChannel.open(regionFile, StandardOpenOption.READ)) {
-            int xzChunk = (chunkZ & 0b11111) << 5 | (chunkX & 0b11111);
+        long offset = (header[0] & 0xFF) << 16;
+        offset |= (header[1] & 0xFF) << 8;
+        offset |= header[2] & 0xFF;
+        offset *= 4096;
+        int size = (header[3] & 0xFF) * 4096;
 
-            byte[] header = new byte[4];
-            channel.position(xzChunk * 4);
-            readFully(channel, header, 0, 4);
+        if (size <= 0) return emptyChunk();
 
-            long offset = (header[0] & 0xFF) << 16;
-            offset |= (header[1] & 0xFF) << 8;
-            offset |= header[2] & 0xFF;
-            offset *= 4096;
-            int size = (header[3] & 0xFF) * 4096;
+        byte[] chunkDataBuffer = new byte[size];
 
-            if (size <= 0) return chunkLoader.emptyChunk();
+        channel.position(offset);
+        readFully(channel, chunkDataBuffer, 0, size);
 
-            byte[] chunkDataBuffer = new byte[size];
-
-            channel.position(offset);
-            readFully(channel, chunkDataBuffer, 0, size);
-
-            return loadChunk(chunkX, chunkZ, chunkDataBuffer, size);
-        } catch (IOException | RuntimeException ex) {
-            throw new IOException("Exception trying to read chunk (%d,%d) from region '%s': %s".formatted(chunkX, chunkZ, regionFile, ex), ex);
-        }
+        return loadChunk(chunkX, chunkZ, chunkDataBuffer, size);
     }
 
     @Override
-    public void iterateAllChunks(ChunkConsumer<T> consumer) throws IOException {
-        if (Files.notExists(regionFile)) return;
+    protected void iterateAllChunks(FileChannel channel, ChunkConsumer<T> consumer) throws IOException {
+        int chunkStartX = getRegionPos().getX() * 32;
+        int chunkStartZ = getRegionPos().getY() * 32;
 
-        long fileLength = Files.size(regionFile);
-        if (fileLength == 0) return;
+        byte[] header = readHeader(channel).array();
+        byte[] chunkDataBuffer = null;
 
-        int chunkStartX = regionPos.getX() * 32;
-        int chunkStartZ = regionPos.getY() * 32;
+        // iterate over all chunks
+        for (int x = 0; x < 32; x++) {
+            for (int z = 0; z < 32; z++) {
+                int xzChunk = (z & 0b11111) << 5 | (x & 0b11111);
 
-        try (FileChannel channel = FileChannel.open(regionFile, StandardOpenOption.READ)) {
-            byte[] header = new byte[1024 * 8];
-            byte[] chunkDataBuffer = null;
+                int size = (header[xzChunk * 4 + 3] & 0xFF) * 4096;
+                if (size <= 0) continue;
 
-            // read the header
-            readFully(channel, header, 0, header.length);
+                int chunkX = chunkStartX + x;
+                int chunkZ = chunkStartZ + z;
 
-            // iterate over all chunks
-            for (int x = 0; x < 32; x++) {
-                for (int z = 0; z < 32; z++) {
-                    int xzChunk = (z & 0b11111) << 5 | (x & 0b11111);
+                int i = xzChunk * 4 + 4096;
+                int timestamp = header[i++] << 24;
+                timestamp |= (header[i++] & 0xFF) << 16;
+                timestamp |= (header[i++] & 0xFF) << 8;
+                timestamp |= header[i] & 0xFF;
 
-                    int size = (header[xzChunk * 4 + 3] & 0xFF) * 4096;
-                    if (size <= 0) continue;
+                // load chunk only if consumers filter returns true
+                if (consumer.filter(chunkX, chunkZ, timestamp)) {
+                    i = xzChunk * 4;
+                    long offset = (header[i++] & 0xFF) << 16;
+                    offset |= (header[i++] & 0xFF) << 8;
+                    offset |= header[i] & 0xFF;
+                    offset *= 4096;
 
-                    int chunkX = chunkStartX + x;
-                    int chunkZ = chunkStartZ + z;
+                    if (chunkDataBuffer == null || chunkDataBuffer.length < size)
+                        chunkDataBuffer = new byte[size];
 
-                    int i = xzChunk * 4 + 4096;
-                    int timestamp = header[i++] << 24;
-                    timestamp |= (header[i++] & 0xFF) << 16;
-                    timestamp |= (header[i++] & 0xFF) << 8;
-                    timestamp |= header[i] & 0xFF;
+                    channel.position(offset);
+                    readFully(channel, chunkDataBuffer, 0, size);
 
-                    // load chunk only if consumers filter returns true
-                    if (consumer.filter(chunkX, chunkZ, timestamp)) {
-                        i = xzChunk * 4;
-                        long offset = (header[i++] & 0xFF) << 16;
-                        offset |= (header[i++] & 0xFF) << 8;
-                        offset |= header[i] & 0xFF;
-                        offset *= 4096;
-
-                        if (chunkDataBuffer == null || chunkDataBuffer.length < size)
-                            chunkDataBuffer = new byte[size];
-
-                        channel.position(offset);
-                        readFully(channel, chunkDataBuffer, 0, size);
-
-                        try {
-                            T chunk = loadChunk(chunkX, chunkZ, chunkDataBuffer, size);
-                            consumer.accept(chunkX, chunkZ, chunk);
-                        } catch (IOException ex) {
-                            consumer.fail(chunkX, chunkZ, ex);
-                        } catch (Exception ex) {
-                            consumer.fail(chunkX, chunkZ, new IOException(ex));
-                        }
-
+                    try {
+                        T chunk = loadChunk(chunkX, chunkZ, chunkDataBuffer, size);
+                        consumer.accept(chunkX, chunkZ, chunk);
+                    } catch (IOException ex) {
+                        consumer.fail(chunkX, chunkZ, ex);
+                    } catch (Exception ex) {
+                        consumer.fail(chunkX, chunkZ, new IOException(ex));
                     }
+
                 }
             }
-        } catch (IOException | RuntimeException ex) {
-            throw new IOException("Exception trying to iterate chunks in region '%s': %s".formatted(regionFile, ex), ex);
         }
     }
 
     @Override
-    public long fingerprint() throws IOException {
-        long now = System.currentTimeMillis();
-        if (now - lastFingerprintUpdate > FINGERPRINT_CACHE_MILLIS) {
-            lastFingerprint = updateFingerprint();
-            lastFingerprintUpdate = now;
-        }
-
-        return lastFingerprint;
-    }
-
-    private long updateFingerprint() throws IOException {
-        if (Files.notExists(regionFile)) return 0;
-
-        long fileLength = Files.size(regionFile);
-        if (fileLength == 0) return 0;
-
-        try (FileChannel channel = FileChannel.open(regionFile, StandardOpenOption.READ)) {
-            ByteBuffer header = ByteBuffer.allocate(1024 * 8);
-            readFully(channel, header, 0, header.capacity());
-            header.flip();
-
-            long hash = 0;
-            while (header.remaining() >= Long.BYTES)
-                hash = 31 * hash + header.getLong();
-            return hash;
-        } catch (IOException | RuntimeException ex) {
-            throw new IOException("Exception trying to fingerprint region '%s': %s".formatted(regionFile, ex), ex);
-        }
-    }
-
-    @Override
-    public T emptyChunk() {
-        return chunkLoader.emptyChunk();
-    }
-
-    @Override
-    public boolean exists() {
-        return Files.exists(regionFile);
+    protected ByteBuffer readHeader(FileChannel channel) throws IOException {
+        ByteBuffer header = ByteBuffer.allocate(1024 * 8);
+        readFully(channel, header, 0, header.capacity());
+        return header.flip();
     }
 
     private T loadChunk(int chunkX, int chunkZ, byte[] data, int size) throws IOException {
@@ -222,7 +146,7 @@ public class MCARegion<T> implements Region<T> {
         //oversized chunks
         if (compressionTypeId > 127) {
             compressionTypeId -= 128;
-            Path chunkFile = regionFile.getParent().resolve("c.%d.%d.mcc".formatted(chunkX, chunkZ));
+            Path chunkFile = getRegionFile().getParent().resolve("c.%d.%d.mcc".formatted(chunkX, chunkZ));
             data = Files.readAllBytes(chunkFile);
             offset = 0;
             size = data.length;
@@ -232,7 +156,7 @@ public class MCARegion<T> implements Region<T> {
         if (compression == null)
             throw new IOException("Unknown chunk compression-id: " + compressionTypeId);
 
-        return chunkLoader.load(data, offset, size, compression);
+        return getChunkLoader().load(data, offset, size, compression);
     }
 
     public static String getRegionFileName(int regionX, int regionZ) {

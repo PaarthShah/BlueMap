@@ -95,6 +95,23 @@ public class MCAUtil {
         return value & 0xF;
     }
 
+    /**
+     * Adds an empty name to the root-compound of the given (uncompressed) nbt-data if it doesn't have one.<br>
+     * Any other data is returned as is.
+     */
+    public static byte[] ensureNamedRoot(byte[] data) {
+        final byte compoundTag = 0x0A;
+        if (data.length < 2 || data[0] != compoundTag) return data;
+
+        // an unnamed root is directly followed by the tag-type of its first element, which is only 0 if the compound is empty
+        if (data.length > 2 && data[1] == 0) return data;
+
+        byte[] named = new byte[data.length + 2];
+        named[0] = compoundTag;
+        System.arraycopy(data, 1, named, 3, data.length - 1);
+        return named;
+    }
+
     public static int ceilLog2(int n) {
         return Integer.SIZE - Integer.numberOfLeadingZeros(n - 1);
     }

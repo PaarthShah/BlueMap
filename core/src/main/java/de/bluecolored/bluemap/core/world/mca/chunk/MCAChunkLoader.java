@@ -69,6 +69,9 @@ public class MCAChunkLoader implements ChunkLoader<Chunk> {
 
     @Override
     public MCAChunk load(byte[] data, int offset, int length, Compression compression) throws IOException {
+        if (compression == Compression.NONE && PumpChunk.isPumpChunk(data, offset, length))
+            return PumpChunk.load(world, nbt, data, offset, length);
+
         InputStream in = new ByteArrayInputStream(data, offset, length);
         in.mark(-1);
 

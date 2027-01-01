@@ -42,10 +42,12 @@ import java.util.regex.Pattern;
 public interface RegionType extends Keyed {
 
     RegionType MCA = new Impl(Key.bluemap("mca"), MCARegion::new, MCARegion::getRegionFileName, MCARegion.FILE_PATTERN);
+    RegionType PUMP = new Impl(Key.bluemap("pump"), PumpRegion::new, PumpRegion::getRegionFileName, PumpRegion.FILE_PATTERN);
 
     RegionType DEFAULT = MCA;
     Registry<RegionType> REGISTRY = new Registry<>(
-            MCA
+            MCA,
+            PUMP
     );
 
     /**
